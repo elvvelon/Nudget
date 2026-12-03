@@ -8,6 +8,9 @@ class Board(models.Model):
     title = models.CharField(max_length=200)
     description = models.TextField(blank=True)
     discord_webhook_url = models.URLField(max_length=500, blank=True)
+    auto_nudge_enabled = models.BooleanField(default=False)
+    nudge_cooldown_hours = models.PositiveIntegerField(default=24)
+    max_auto_nudges = models.PositiveSmallIntegerField(default=3)
     created_at = models.DateTimeField(auto_now_add=True)
 
     class Meta:
@@ -49,6 +52,7 @@ class Column(models.Model):
     title = models.CharField(max_length=100)
     position = models.PositiveIntegerField(default=0)
     is_done_column = models.BooleanField(default=False)
+    stagnation_days = models.PositiveSmallIntegerField(default=3)
 
     class Meta:
         db_table = "columns"
@@ -59,7 +63,7 @@ class Column(models.Model):
 
 
 class Card(models.Model):
-    """A task card that lives in a column and may have an assignee."""
+    """A task card that lives in a column and may have multiple assignees."""
 
     class Priority(models.TextChoices):
         LOW = "low", "Low"
@@ -68,10 +72,8 @@ class Card(models.Model):
         CRITICAL = "critical", "Critical"
 
     column = models.ForeignKey(Column, on_delete=models.CASCADE, related_name="cards")
-    assignee = models.ForeignKey(
+    assignees = models.ManyToManyField(
         settings.AUTH_USER_MODEL,
-        on_delete=models.SET_NULL,
-        null=True,
         blank=True,
         related_name="assigned_cards",
     )
@@ -81,6 +83,7 @@ class Card(models.Model):
     position = models.PositiveIntegerField(default=0)
     due_date = models.DateTimeField(null=True, blank=True)
     last_nudged_at = models.DateTimeField(null=True, blank=True)
+    auto_nudge_count = models.PositiveSmallIntegerField(default=0)
     updated_at = models.DateTimeField(auto_now=True)
 
     class Meta:
@@ -119,7 +122,11 @@ class CardActivity(models.Model):
 
     card = models.ForeignKey(Card, on_delete=models.CASCADE, related_name="activities")
     user = models.ForeignKey(
-        settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name="performed_activities"
+        settings.AUTH_USER_MODEL,
+        on_delete=models.CASCADE,
+        null=True,
+        blank=True,
+        related_name="performed_activities",
     )
     target_user = models.ForeignKey(
         settings.AUTH_USER_MODEL,

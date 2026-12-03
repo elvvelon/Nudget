@@ -38,7 +38,7 @@ Roles are assigned **per board** (`BoardMembership`), allowing a user to be a Te
 
 | Role | Capabilities & Permissions |
 | :--- | :--- |
-| **Owner (Team Lead)** | • Full control over board settings, columns, and deletion.<br>• Invite/remove board members and assign roles.<br>• Configure the Discord Webhook URL and select the AI Nudge tone.<br>• Trigger AI requirement breakdowns and bulk-approve tasks.<br>• Move cards from `Code Review` to `Done` (final approval). |
+| **Owner (Team Lead)** | • Full control over board settings, columns, and deletion.<br>• Invite/remove board members and assign roles.<br>• Configure the Discord Webhook URL and auto-nudge settings.<br>• Trigger AI requirement breakdowns and bulk-approve tasks.<br>• Move cards from `Code Review` to `Done` (final approval). |
 | **Member (Contributor)** | • Create, edit, and assign task cards.<br>• Move cards across workflow columns (up to `Code Review`).<br>• Manage and check off subtasks.<br>• Trigger manual "Nudge" reminders for stagnant tasks. |
 | **Viewer (Guest)** | • Read-only access to the board, columns, cards, and progress checklists.<br>• Cannot modify board state, create tasks, or trigger notifications. |
 
@@ -54,6 +54,7 @@ To satisfy advanced project requirements, Nudget implements two core non-trivial
 * **Human-in-the-Loop Workflow:** The draft is displayed on the frontend for user review. Once approved, the selected tasks are saved, preventing database pollution.
 
 ### 2. **Uniform Discord Notifications & Procrastination Nudging:**
-* Each board can be linked to a Discord channel via a standard webhook URL.
-* **Automated & Manual Alerts:** When a task sits stagnant in progress without updates for too long, a uniform structured notification is dispatched to the team's Discord channel.
-* Team members can also manually trigger a **"Nudge"** button on any stalled card to ping the assigned user via Discord, keeping everyone accountable without over-engineering text generation.
+* Each board can be linked to a Discord channel via a standard webhook URL, with per-board controls (`auto_nudge_enabled`, `nudge_cooldown_hours`, `max_auto_nudges`) and per-column stagnation thresholds (defaults: **5 days** for `To Do`, **3 days** for active columns, skipped for `Done`).
+* **Assignment Alerts:** When members are assigned to a card, the board's Discord channel receives a notification tagging the newly assigned users (`<@discord_id>`).
+* **Manual Nudge:** Team members (`Member` / `Owner`) can trigger `POST /api/cards/{id}/nudge/` on any unfinished assigned card to ping all its assignees in Discord, protected by an anti-spam cooldown.
+* **Automated Stagnation Digest:** Running `python manage.py send_auto_nudges` (e.g., via `cron`, with `--dry-run` support) groups stagnant cards per user into a single board digest and stops after 3 reminders per card until the card or its subtasks are updated.

@@ -1,6 +1,7 @@
 from django.db import transaction
 from django.db.models import Max, Prefetch
 from django.shortcuts import get_object_or_404
+from django.utils import timezone
 from rest_framework import mixins, serializers, status, viewsets
 from rest_framework.decorators import action
 from rest_framework.exceptions import PermissionDenied, ValidationError
@@ -18,16 +19,17 @@ from .serializers import (
     ColumnSerializer,
     SubtaskSerializer,
 )
+from .services.nudges import notify_card_assigned, send_manual_nudge
 
 OWNER = BoardMember.Role.OWNER
 MEMBER = BoardMember.Role.MEMBER
 VIEWER = BoardMember.Role.VIEWER
 
 DEFAULT_COLUMNS = [
-    ("To Do", False),
-    ("In Progress", False),
-    ("Review", False),
-    ("Done", True),
+    ("To Do", False, 5),
+    ("In Progress", False, 3),
+    ("Review", False, 3),
+    ("Done", True, 3),
 ]
 
 CARD_TEXT_FIELDS = ["title", "description", "priority", "due_date"]
@@ -54,7 +56,7 @@ class BoardViewSet(viewsets.ModelViewSet):
             .order_by("-created_at")
         )
         if self.action == "retrieve":
-            cards = Card.objects.select_related("assignee").prefetch_related("subtasks")
+            cards = Card.objects.prefetch_related("assignees", "subtasks")
             queryset = queryset.prefetch_related(
                 Prefetch("members", queryset=BoardMember.objects.select_related("user")),
                 Prefetch("columns__cards", queryset=cards),
@@ -72,8 +74,14 @@ class BoardViewSet(viewsets.ModelViewSet):
         board = serializer.save()
         BoardMember.objects.create(board=board, user=self.request.user, role=OWNER)
         Column.objects.bulk_create(
-            Column(board=board, title=title, position=index, is_done_column=is_done)
-            for index, (title, is_done) in enumerate(DEFAULT_COLUMNS)
+            Column(
+                board=board,
+                title=title,
+                position=index,
+                is_done_column=is_done,
+                stagnation_days=stagnation_days,
+            )
+            for index, (title, is_done, stagnation_days) in enumerate(DEFAULT_COLUMNS)
         )
 
     def perform_update(self, serializer):
@@ -176,6 +184,22 @@ class ColumnViewSet(
             action_type=CardActivity.ActionType.CREATED,
             destination_column=column,
         )
+        assignees = list(card.assignees.all())
+        if assignees:
+            CardActivity.objects.bulk_create(
+                [
+                    CardActivity(
+                        card=card,
+                        user=request.user,
+                        target_user=assignee,
+                        action_type=CardActivity.ActionType.ASSIGNED,
+                    )
+                    for assignee in assignees
+                ]
+            )
+            transaction.on_commit(
+                lambda: notify_card_assigned(card, assignees, assigned_by=request.user)
+            )
         return Response(CardSerializer(card).data, status=status.HTTP_201_CREATED)
 
 
@@ -196,8 +220,9 @@ class CardViewSet(
         return (
             Card.objects.filter(column__board__members__user=self.request.user)
             .distinct()
-            .select_related("column__board", "assignee")
+            .select_related("column__board")
             .prefetch_related(
+                "assignees",
                 "subtasks",
                 Prefetch(
                     "activities",
@@ -221,12 +246,12 @@ class CardViewSet(
         require_role(self.request.user, board, MEMBER)
 
         old_column = card.column
-        old_assignee = card.assignee
+        old_assignees = set(card.assignees.all())
         old_text = {field: getattr(card, field) for field in CARD_TEXT_FIELDS}
 
         data = serializer.validated_data
         new_column = data.get("column", old_column)
-        extra = {}
+        extra = {"auto_nudge_count": 0}
         if new_column != old_column and "position" not in data:
             extra["position"] = next_position(new_column.cards)
         card = serializer.save(**extra)
@@ -238,8 +263,15 @@ class CardViewSet(
 
         if any(getattr(card, field) != old_text[field] for field in CARD_TEXT_FIELDS):
             log(CardActivity.ActionType.UPDATED)
-        if card.assignee != old_assignee:
-            log(CardActivity.ActionType.ASSIGNED, target_user=card.assignee)
+
+        new_assignees = [user for user in card.assignees.all() if user not in old_assignees]
+        for assignee in new_assignees:
+            log(CardActivity.ActionType.ASSIGNED, target_user=assignee)
+        if new_assignees:
+            transaction.on_commit(
+                lambda: notify_card_assigned(card, new_assignees, assigned_by=self.request.user)
+            )
+
         if card.column != old_column:
             log(
                 CardActivity.ActionType.MOVED,
@@ -251,6 +283,17 @@ class CardViewSet(
         require_role(self.request.user, instance.column.board, MEMBER)
         instance.delete()
 
+    @action(detail=True, methods=["post"], url_path="nudge")
+    def nudge(self, request, pk=None):
+        """POST /api/cards/{id}/nudge/ — send a Discord reminder to card assignees (member+)."""
+        card = self.get_object()
+        require_role(request.user, card.column.board, MEMBER)
+        send_manual_nudge(card, nudged_by=request.user)
+        return Response(
+            {"detail": "Reminder sent.", "last_nudged_at": card.last_nudged_at},
+            status=status.HTTP_200_OK,
+        )
+
     @action(detail=True, methods=["post"], url_path="subtasks")
     def add_subtask(self, request, pk=None):
         """POST /api/cards/{id}/subtasks/ — add a checklist item to the card (member+)."""
@@ -260,6 +303,7 @@ class CardViewSet(
         serializer.is_valid(raise_exception=True)
         position = serializer.validated_data.get("position", next_position(card.subtasks))
         serializer.save(card=card, position=position)
+        Card.objects.filter(pk=card.pk).update(updated_at=timezone.now(), auto_nudge_count=0)
         return Response(serializer.data, status=status.HTTP_201_CREATED)
 
 
@@ -280,8 +324,13 @@ class SubtaskViewSet(
 
     def perform_update(self, serializer):
         require_role(self.request.user, serializer.instance.card.column.board, MEMBER)
-        serializer.save()
+        subtask = serializer.save()
+        Card.objects.filter(pk=subtask.card_id).update(
+            updated_at=timezone.now(), auto_nudge_count=0
+        )
 
     def perform_destroy(self, instance):
         require_role(self.request.user, instance.card.column.board, MEMBER)
+        card_id = instance.card_id
         instance.delete()
+        Card.objects.filter(pk=card_id).update(updated_at=timezone.now(), auto_nudge_count=0)

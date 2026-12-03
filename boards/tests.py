@@ -1,11 +1,18 @@
-"""Tests for the boards API: boards, members, columns, cards, subtasks and activity history."""
+"""Tests for the boards API: boards, members, columns, cards, subtasks, activity history and nudges."""
 
+from datetime import timedelta
+from io import StringIO
+from unittest.mock import patch
+
+from django.core.management import call_command
+from django.utils import timezone
 from rest_framework import status
 from rest_framework.test import APITestCase
 
 from users.models import User
 
 from .models import Board, BoardMember, Card, CardActivity, Column, Subtask
+from .services.nudges import run_auto_nudges
 
 PASSWORD = "Str0ng-pass-123"
 
@@ -56,6 +63,8 @@ class BoardTests(BoardAPITestCase):
             list(self.board.columns.values_list("title", flat=True)),
             ["To Do", "In Progress", "Review", "Done"],
         )
+        self.assertEqual(self.todo.stagnation_days, 5)
+        self.assertEqual(self.board.columns.get(title="In Progress").stagnation_days, 3)
         self.assertTrue(self.done.is_done_column)
 
     def test_list_shows_only_my_boards(self):
@@ -244,10 +253,10 @@ class CardTests(BoardAPITestCase):
         self.assertEqual((first["position"], second["position"]), (0, 1))
 
     def test_assignee_must_be_board_member(self):
-        response = self.create_card(assignee_id=self.outsider.id)
+        response = self.create_card(assignee_ids=[self.outsider.id])
 
         self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
-        self.assertIn("assignee_id", response.data)
+        self.assertIn("assignee_ids", response.data)
 
     def test_card_cannot_move_to_another_board(self):
         card_id = self.create_card().data["id"]
@@ -275,13 +284,17 @@ class CardTests(BoardAPITestCase):
         card_id = self.create_card().data["id"]
 
         self.client.patch(
-            f"/api/cards/{card_id}/", {"assignee_id": self.member.id, "title": "Write more tests"}
+            f"/api/cards/{card_id}/",
+            {"assignee_ids": [self.member.id, self.owner.id], "title": "Write more tests"},
         )
 
         actions = set(
             CardActivity.objects.filter(card_id=card_id).values_list("action_type", flat=True)
         )
         self.assertEqual(actions, {"created", "updated", "assigned"})
+        self.assertEqual(
+            CardActivity.objects.filter(card_id=card_id, action_type="assigned").count(), 2
+        )
 
     def test_viewer_can_read_card_with_history(self):
         card_id = self.create_card().data["id"]
@@ -365,3 +378,165 @@ class SubtaskTests(BoardAPITestCase):
 
         self.assertEqual(response.status_code, status.HTTP_204_NO_CONTENT)
         self.assertFalse(Subtask.objects.filter(pk=subtask.id).exists())
+
+
+class DiscordNudgeTests(BoardAPITestCase):
+    WEBHOOK_URL = "https://discord.com/api/webhooks/123456/secret-token"
+
+    def setUp(self):
+        super().setUp()
+        self.board.discord_webhook_url = self.WEBHOOK_URL
+        self.board.auto_nudge_enabled = True
+        self.board.save()
+        self.in_progress = self.board.columns.get(title="In Progress")
+
+        self.member.discord_id = "111222333"
+        self.member.save(update_fields=["discord_id"])
+        self.owner.display_name = "Team Lead"
+        self.owner.save(update_fields=["display_name"])
+
+    @patch("boards.services.nudges.send_discord_webhook", return_value=True)
+    def test_assigning_card_sends_discord_notification_excluding_actor(self, mock_send):
+        with self.captureOnCommitCallbacks(execute=True):
+            response = self.client.post(
+                f"/api/columns/{self.todo.id}/cards/",
+                {"title": "Implement webhooks", "assignee_ids": [self.owner.id, self.member.id]},
+            )
+
+        self.assertEqual(response.status_code, status.HTTP_201_CREATED)
+        mock_send.assert_called_once()
+        _, kwargs = mock_send.call_args
+        self.assertIn("<@111222333>", kwargs["content"])
+        self.assertNotIn("Team Lead", kwargs["content"])
+        self.assertIn("Implement webhooks", kwargs["content"])
+
+    @patch("boards.services.nudges.send_discord_webhook", return_value=True)
+    def test_manual_nudge_mentions_all_assignees_and_preserves_updated_at(self, mock_send):
+        card = Card.objects.create(column=self.in_progress, title="Fix auth")
+        card.assignees.set([self.member, self.owner])
+        old_updated_at = timezone.now() - timedelta(days=4)
+        Card.objects.filter(pk=card.pk).update(updated_at=old_updated_at)
+
+        self.login(self.member)
+        response = self.client.post(f"/api/cards/{card.id}/nudge/")
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        mock_send.assert_called_once()
+        _, kwargs = mock_send.call_args
+        self.assertIn("<@111222333>", kwargs["content"])
+        self.assertIn("Team Lead", kwargs["content"])
+
+        card.refresh_from_db()
+        self.assertIsNotNone(card.last_nudged_at)
+        self.assertEqual(card.updated_at, old_updated_at)
+        self.assertEqual(
+            CardActivity.objects.filter(card=card, action_type="nudged").count(), 2
+        )
+
+    @patch("boards.services.nudges.send_discord_webhook", return_value=True)
+    def test_manual_nudge_enforces_permissions_and_cooldown(self, mock_send):
+        card = Card.objects.create(column=self.in_progress, title="Fix auth")
+        card.assignees.set([self.member])
+
+        self.login(self.viewer)
+        forbidden = self.client.post(f"/api/cards/{card.id}/nudge/")
+        self.assertEqual(forbidden.status_code, status.HTTP_403_FORBIDDEN)
+
+        self.login(self.owner)
+        first = self.client.post(f"/api/cards/{card.id}/nudge/")
+        second = self.client.post(f"/api/cards/{card.id}/nudge/")
+        self.assertEqual(first.status_code, status.HTTP_200_OK)
+        self.assertEqual(second.status_code, status.HTTP_429_TOO_MANY_REQUESTS)
+        self.assertEqual(mock_send.call_count, 1)
+
+    def test_manual_nudge_rejects_done_or_unassigned_cards(self):
+        unassigned = Card.objects.create(column=self.todo, title="No owner")
+        done_card = Card.objects.create(column=self.done, title="Finished")
+        done_card.assignees.set([self.member])
+
+        r1 = self.client.post(f"/api/cards/{unassigned.id}/nudge/")
+        r2 = self.client.post(f"/api/cards/{done_card.id}/nudge/")
+
+        self.assertEqual(r1.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertEqual(r2.status_code, status.HTTP_400_BAD_REQUEST)
+
+    @patch("boards.services.nudges.send_discord_webhook", return_value=True)
+    def test_auto_nudge_respects_column_thresholds_and_stops_at_max(self, mock_send):
+        now = timezone.now()
+
+        # To Do needs 5 days: 4 days old should NOT trigger, 6 days old SHOULD trigger.
+        todo_fresh = Card.objects.create(column=self.todo, title="Todo 4d")
+        todo_stale = Card.objects.create(column=self.todo, title="Todo 6d")
+        # In Progress needs 3 days: 4 days old SHOULD trigger.
+        prog_stale = Card.objects.create(column=self.in_progress, title="InProg 4d")
+        # Done should NEVER trigger.
+        done_stale = Card.objects.create(column=self.done, title="Done 10d")
+
+        for c in (todo_fresh, todo_stale, prog_stale, done_stale):
+            c.assignees.set([self.member])
+
+        Card.objects.filter(pk=todo_fresh.pk).update(updated_at=now - timedelta(days=4))
+        Card.objects.filter(pk=todo_stale.pk).update(updated_at=now - timedelta(days=6))
+        Card.objects.filter(pk=prog_stale.pk).update(updated_at=now - timedelta(days=4))
+        Card.objects.filter(pk=done_stale.pk).update(updated_at=now - timedelta(days=10))
+
+        # 1st auto-nudge
+        summary = run_auto_nudges(now=now)
+        self.assertEqual(summary["boards_notified"], 1)
+        self.assertEqual(summary["cards_nudged"], 2)
+        _, kwargs = mock_send.call_args
+        self.assertIn("<@111222333>", kwargs["content"])
+        self.assertIn("2", kwargs["content"])
+        self.assertIn("Todo 6d", kwargs["content"])
+        self.assertIn("InProg 4d", kwargs["content"])
+        self.assertNotIn("Todo 4d", kwargs["content"])
+        self.assertNotIn("Done 10d", kwargs["content"])
+
+        # Within 24h cooldown: nothing sent
+        summary_cd = run_auto_nudges(now=now + timedelta(hours=12))
+        self.assertEqual(summary_cd["cards_nudged"], 0)
+
+        # 2nd and 3rd auto-nudges succeed; todo_stale and prog_stale reach max_auto_nudges=3
+        run_auto_nudges(now=now + timedelta(hours=25))
+        run_auto_nudges(now=now + timedelta(hours=50))
+        todo_stale.refresh_from_db()
+        prog_stale.refresh_from_db()
+        self.assertEqual(todo_stale.auto_nudge_count, 3)
+        self.assertEqual(prog_stale.auto_nudge_count, 3)
+
+        # At +75h only todo_fresh (which crossed 5 days at +25h) gets its 3rd nudge;
+        # todo_stale and prog_stale are already stopped at 3.
+        summary_75 = run_auto_nudges(now=now + timedelta(hours=75))
+        self.assertEqual(summary_75["cards_nudged"], 1)
+        todo_stale.refresh_from_db()
+        prog_stale.refresh_from_db()
+        todo_fresh.refresh_from_db()
+        self.assertEqual(todo_stale.auto_nudge_count, 3)
+        self.assertEqual(prog_stale.auto_nudge_count, 3)
+        self.assertEqual(todo_fresh.auto_nudge_count, 3)
+
+        # At +100h all stagnant cards have reached max_auto_nudges=3 -> nothing sent
+        summary_stopped = run_auto_nudges(now=now + timedelta(hours=100))
+        self.assertEqual(summary_stopped["cards_nudged"], 0)
+        self.assertEqual(mock_send.call_count, 4)
+
+        # Updating a subtask resets auto_nudge_count back to 0
+        subtask = Subtask.objects.create(card=prog_stale, title="Step 1")
+        self.client.patch(f"/api/subtasks/{subtask.id}/", {"is_completed": True})
+        prog_stale.refresh_from_db()
+        self.assertEqual(prog_stale.auto_nudge_count, 0)
+
+    @patch("boards.services.nudges.send_discord_webhook", return_value=True)
+    def test_management_command_dry_run_does_not_send(self, mock_send):
+        card = Card.objects.create(column=self.in_progress, title="Stale task")
+        card.assignees.set([self.member])
+        Card.objects.filter(pk=card.pk).update(updated_at=timezone.now() - timedelta(days=5))
+
+        out = StringIO()
+        call_command("send_auto_nudges", "--dry-run", stdout=out)
+
+        mock_send.assert_not_called()
+        card.refresh_from_db()
+        self.assertEqual(card.auto_nudge_count, 0)
+        self.assertIn("[DRY RUN]", out.getvalue())
+        self.assertIn("cards nudged 1", out.getvalue())

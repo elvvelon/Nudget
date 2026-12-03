@@ -46,17 +46,13 @@ class CardActivitySerializer(serializers.ModelSerializer):
 
 
 class CardSerializer(serializers.ModelSerializer):
-    """Card fields for create and update.
+    """Card fields for create and update."""
 
-    `assignee_id` and `column_id` are validated against the card's board:
-    the assignee must be a board member and the column must belong to the same board.
-    """
-
-    assignee = UserShortSerializer(read_only=True)
-    assignee_id = serializers.PrimaryKeyRelatedField(
-        source="assignee",
+    assignees = UserShortSerializer(many=True, read_only=True)
+    assignee_ids = serializers.PrimaryKeyRelatedField(
+        source="assignees",
         queryset=User.objects.all(),
-        allow_null=True,
+        many=True,
         required=False,
         write_only=True,
     )
@@ -74,12 +70,13 @@ class CardSerializer(serializers.ModelSerializer):
             "priority",
             "position",
             "due_date",
-            "assignee",
-            "assignee_id",
+            "assignees",
+            "assignee_ids",
             "last_nudged_at",
+            "auto_nudge_count",
             "updated_at",
         ]
-        read_only_fields = ["last_nudged_at", "updated_at"]
+        read_only_fields = ["last_nudged_at", "auto_nudge_count", "updated_at"]
         extra_kwargs = {"position": {"required": False}}
 
     def get_board(self):
@@ -88,10 +85,12 @@ class CardSerializer(serializers.ModelSerializer):
             return self.instance.column.board
         return self.context["board"]
 
-    def validate_assignee_id(self, user):
-        if user is not None and get_role(user, self.get_board()) is None:
-            raise serializers.ValidationError("The assignee must be a member of this board.")
-        return user
+    def validate_assignee_ids(self, users):
+        board = self.get_board()
+        for user in users:
+            if get_role(user, board) is None:
+                raise serializers.ValidationError("Every assignee must be a member of this board.")
+        return users
 
     def validate_column_id(self, column):
         if column.board_id != self.get_board().id:
@@ -112,7 +111,7 @@ class CardDetailSerializer(CardSerializer):
 class CardOnBoardSerializer(serializers.ModelSerializer):
     """Compact card shown inside a column on the kanban view."""
 
-    assignee = UserShortSerializer(read_only=True)
+    assignees = UserShortSerializer(many=True, read_only=True)
     subtasks_total = serializers.SerializerMethodField()
     subtasks_done = serializers.SerializerMethodField()
 
@@ -124,7 +123,7 @@ class CardOnBoardSerializer(serializers.ModelSerializer):
             "priority",
             "position",
             "due_date",
-            "assignee",
+            "assignees",
             "subtasks_total",
             "subtasks_done",
             "updated_at",
@@ -142,8 +141,11 @@ class ColumnSerializer(serializers.ModelSerializer):
 
     class Meta:
         model = Column
-        fields = ["id", "title", "position", "is_done_column"]
-        extra_kwargs = {"position": {"required": False}}
+        fields = ["id", "title", "position", "is_done_column", "stagnation_days"]
+        extra_kwargs = {
+            "position": {"required": False},
+            "stagnation_days": {"required": False},
+        }
 
 
 class ColumnWithCardsSerializer(ColumnSerializer):
@@ -198,7 +200,17 @@ class BoardSerializer(serializers.ModelSerializer):
 
     class Meta:
         model = Board
-        fields = ["id", "title", "description", "discord_webhook_url", "created_at", "my_role"]
+        fields = [
+            "id",
+            "title",
+            "description",
+            "discord_webhook_url",
+            "auto_nudge_enabled",
+            "nudge_cooldown_hours",
+            "max_auto_nudges",
+            "created_at",
+            "my_role",
+        ]
         read_only_fields = ["created_at"]
 
     def get_my_role(self, board):

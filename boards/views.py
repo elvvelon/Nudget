@@ -285,10 +285,11 @@ class CardViewSet(
 
     @action(detail=True, methods=["post"], url_path="nudge")
     def nudge(self, request, pk=None):
-        """POST /api/cards/{id}/nudge/ — send a Discord reminder to card assignees (member+)."""
+        """POST /api/cards/{id}/nudge/ — send a Discord reminder to selected users or assignees (member+)."""
         card = self.get_object()
         require_role(request.user, card.column.board, MEMBER)
-        send_manual_nudge(card, nudged_by=request.user)
+        user_ids = request.data.get("user_ids") if isinstance(request.data, dict) else None
+        send_manual_nudge(card, nudged_by=request.user, target_user_ids=user_ids)
         return Response(
             {"detail": "Reminder sent.", "last_nudged_at": card.last_nudged_at},
             status=status.HTTP_200_OK,

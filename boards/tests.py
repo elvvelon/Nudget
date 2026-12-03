@@ -406,8 +406,9 @@ class DiscordNudgeTests(BoardAPITestCase):
         self.assertEqual(response.status_code, status.HTTP_201_CREATED)
         mock_send.assert_called_once()
         _, kwargs = mock_send.call_args
-        self.assertIn("<@111222333>", kwargs["content"])
-        self.assertNotIn("Team Lead", kwargs["content"])
+        mentions_part = kwargs["content"].split("—")[0]
+        self.assertIn("<@111222333>", mentions_part)
+        self.assertNotIn("Team Lead", mentions_part)
         self.assertIn("Implement webhooks", kwargs["content"])
 
     @patch("boards.services.nudges.send_discord_webhook", return_value=True)
@@ -459,6 +460,33 @@ class DiscordNudgeTests(BoardAPITestCase):
 
         self.assertEqual(r1.status_code, status.HTTP_400_BAD_REQUEST)
         self.assertEqual(r2.status_code, status.HTTP_400_BAD_REQUEST)
+
+    @patch("boards.services.nudges.send_discord_webhook", return_value=True)
+    def test_manual_nudge_supports_targeted_user_ids(self, mock_send):
+        card = Card.objects.create(column=self.in_progress, title="Target check")
+        card.assignees.set([self.member, self.owner])
+
+        bad = self.client.post(
+            f"/api/cards/{card.id}/nudge/",
+            {"user_ids": [self.outsider.id]},
+            format="json",
+        )
+        self.assertEqual(bad.status_code, status.HTTP_400_BAD_REQUEST)
+
+        response = self.client.post(
+            f"/api/cards/{card.id}/nudge/",
+            {"user_ids": [self.member.id]},
+            format="json",
+        )
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        mock_send.assert_called_once()
+        _, kwargs = mock_send.call_args
+        mentions_part = kwargs["content"].split("—")[0]
+        self.assertIn("<@111222333>", mentions_part)
+        self.assertNotIn("Team Lead", mentions_part)
+        self.assertEqual(
+            CardActivity.objects.filter(card=card, action_type="nudged").count(), 1
+        )
 
     @patch("boards.services.nudges.send_discord_webhook", return_value=True)
     def test_auto_nudge_respects_column_thresholds_and_stops_at_max(self, mock_send):

@@ -1,5 +1,7 @@
 # Nudget — AI-Powered Kanban & Anti-Procrastination Hub
 
+> **Frontend repository:** [elvvelon/NudgetFront](https://github.com/elvvelon/NudgetFront)
+
 ## Overview
 
 **The Problem:**
@@ -58,3 +60,61 @@ To satisfy advanced project requirements, Nudget implements two core non-trivial
 * **Assignment Alerts:** When members are assigned to a card, the board's Discord channel receives a notification tagging the newly assigned users (`<@discord_id>`).
 * **Manual Nudge:** Team members (`Member` / `Owner`) can trigger `POST /api/cards/{id}/nudge/` on any unfinished assigned card to ping all its assignees in Discord, protected by an anti-spam cooldown.
 * **Automated Stagnation Digest:** Running `python manage.py send_auto_nudges` (e.g., via `cron`, with `--dry-run` support) groups stagnant cards per user into a single board digest and stops after 3 reminders per card until the card or its subtasks are updated.
+
+---
+
+## Getting Started
+
+### Prerequisites
+* Python 3.10+
+* (Optional) Frontend client: [NudgetFront](https://github.com/elvvelon/NudgetFront)
+
+### 1. Clone and set up a virtual environment
+
+```bash
+git clone https://github.com/elvvelon/Nudget.git
+cd Nudget
+python3 -m venv .venv
+```
+
+Activate the virtual environment:
+* **macOS / Linux:** `source .venv/bin/activate`
+* **Windows (PowerShell):** `.venv\Scripts\Activate.ps1`
+
+### 2. Install dependencies and apply migrations
+
+```bash
+pip install -r requirements.txt
+python manage.py migrate
+```
+
+### 3. Run the development server
+
+```bash
+python manage.py runserver
+```
+
+The API will be available at `http://127.0.0.1:8000/api/` (Django Admin at `http://127.0.0.1:8000/admin/`).  
+CORS is pre-configured for the [NudgetFront](https://github.com/elvvelon/NudgetFront) dev server (`http://localhost:5173` / `http://localhost:4173`).
+
+You can also import [docs/nudget.postman_collection.json](docs/nudget.postman_collection.json) into Postman to test all endpoints.
+
+### 4. Run tests
+
+```bash
+python manage.py test
+```
+
+### 5. Automated Discord Nudges (Cron)
+
+Preview stagnant cards without sending webhooks:
+
+```bash
+python manage.py send_auto_nudges --dry-run
+```
+
+Schedule periodic checks with `crontab -e` (e.g., every hour — per-board cooldowns prevent duplicate spam):
+
+```cron
+0 * * * * cd /path/to/Nudget && .venv/bin/python manage.py send_auto_nudges
+```

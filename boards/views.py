@@ -283,6 +283,17 @@ class CardViewSet(
         require_role(self.request.user, instance.column.board, MEMBER)
         instance.delete()
 
+    @action(detail=True, methods=["post"], url_path="nudge")
+    def nudge(self, request, pk=None):
+        """POST /api/cards/{id}/nudge/ — send a Discord reminder to card assignees (member+)."""
+        card = self.get_object()
+        require_role(request.user, card.column.board, MEMBER)
+        send_manual_nudge(card, nudged_by=request.user)
+        return Response(
+            {"detail": "Reminder sent.", "last_nudged_at": card.last_nudged_at},
+            status=status.HTTP_200_OK,
+        )
+
     @action(detail=True, methods=["post"], url_path="subtasks")
     def add_subtask(self, request, pk=None):
         """POST /api/cards/{id}/subtasks/ — add a checklist item to the card (member+)."""

@@ -9,7 +9,7 @@ from django.utils import timezone
 from rest_framework import status
 from rest_framework.exceptions import APIException, ValidationError
 
-from boards.models import Board, Card, CardActivity
+from boards.models import Board, BoardMember, Card, CardActivity
 
 from .discord import format_mention, format_mentions, send_discord_webhook
 
@@ -51,8 +51,8 @@ def notify_card_assigned(card: Card, new_assignees: list, assigned_by=None) -> b
     return send_discord_webhook(board.discord_webhook_url, content=content)
 
 
-def send_manual_nudge(card: Card, nudged_by, now=None) -> Card:
-    """Send a manual Discord reminder to all assignees of a card."""
+def send_manual_nudge(card: Card, nudged_by, now=None, target_user_ids=None) -> Card:
+    """Send a manual Discord reminder to selected board members or all card assignees."""
     now = now or timezone.now()
     board = card.column.board
 
@@ -61,9 +61,26 @@ def send_manual_nudge(card: Card, nudged_by, now=None) -> Card:
     if card.column.is_done_column:
         raise ValidationError("Cannot nudge a card in a Done column.")
 
-    assignees = list(card.assignees.all())
-    if not assignees:
-        raise ValidationError("This card has no assignees to nudge.")
+    if target_user_ids is None:
+        recipients = list(card.assignees.all())
+        if not recipients:
+            raise ValidationError("This card has no assignees to nudge.")
+    else:
+        if not isinstance(target_user_ids, list) or not target_user_ids:
+            raise ValidationError("Select at least one user to nudge.")
+        try:
+            requested_ids = list(dict.fromkeys(int(uid) for uid in target_user_ids))
+        except (TypeError, ValueError) as exc:
+            raise ValidationError("user_ids must be a list of user IDs.") from exc
+
+        memberships = (
+            BoardMember.objects.filter(board=board, user_id__in=requested_ids)
+            .select_related("user")
+        )
+        users_by_id = {m.user_id: m.user for m in memberships}
+        if len(users_by_id) != len(requested_ids):
+            raise ValidationError("Every nudged user must be a member of this board.")
+        recipients = [users_by_id[uid] for uid in requested_ids]
 
     cooldown_hours = getattr(
         settings, "MANUAL_NUDGE_COOLDOWN_HOURS", DEFAULT_MANUAL_NUDGE_COOLDOWN_HOURS
@@ -71,7 +88,7 @@ def send_manual_nudge(card: Card, nudged_by, now=None) -> Card:
     if card.last_nudged_at and now - card.last_nudged_at < timedelta(hours=cooldown_hours):
         raise NudgeCooldownError()
 
-    mentions = format_mentions(assignees)
+    mentions = format_mentions(recipients)
     content = (
         f"🔔 {mentions} — {nudged_by} is nudging you about **{card.title}** "
         f"(column *{card.column.title}* on board *{board.title}*)."
@@ -88,10 +105,10 @@ def send_manual_nudge(card: Card, nudged_by, now=None) -> Card:
             CardActivity(
                 card=card,
                 user=nudged_by,
-                target_user=assignee,
+                target_user=recipient,
                 action_type=CardActivity.ActionType.NUDGED,
             )
-            for assignee in assignees
+            for recipient in recipients
         ]
     )
     return card

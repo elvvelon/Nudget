@@ -1,10 +1,12 @@
-"""Tests for the boards API: boards, members, columns, cards, subtasks, activity history and nudges."""
+"""Tests for the boards API: boards, members, columns, cards, subtasks, activity history, nudges and AI."""
 
+import json
 from datetime import timedelta
 from io import StringIO
 from unittest.mock import patch
 
 from django.core.management import call_command
+from django.test import override_settings
 from django.utils import timezone
 from rest_framework import status
 from rest_framework.test import APITestCase
@@ -568,3 +570,189 @@ class DiscordNudgeTests(BoardAPITestCase):
         self.assertEqual(card.auto_nudge_count, 0)
         self.assertIn("[DRY RUN]", out.getvalue())
         self.assertIn("cards nudged 1", out.getvalue())
+
+
+class AIAssistantTests(BoardAPITestCase):
+    def setUp(self):
+        super().setUp()
+        self.in_progress = self.board.columns.get(title="In Progress")
+        self.existing_card = Card.objects.create(
+            column=self.in_progress, title="Existing Auth API", priority="high"
+        )
+        self.existing_card.assignees.set([self.member])
+        Subtask.objects.create(card=self.existing_card, title="JWT login", is_completed=True)
+
+    @patch(
+        "boards.services.ai.call_groq",
+        return_value=("Start by finishing Existing Auth API.", "openai/gpt-oss-120b"),
+    )
+    def test_ai_chat_passes_board_context_and_history(self, mock_groq):
+        self.login(self.member)
+
+        response = self.client.post(
+            f"/api/boards/{self.board.id}/ai-chat/",
+            {
+                "message": "What should I focus on?",
+                "history": [
+                    {"role": "user", "content": "Hi"},
+                    {"role": "assistant", "content": "Hello!"},
+                ],
+            },
+            format="json",
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(response.data["reply"], "Start by finishing Existing Auth API.")
+        self.assertEqual(response.data["model"], "openai/gpt-oss-120b")
+
+        messages = mock_groq.call_args.args[0]
+        self.assertEqual(messages[0]["role"], "system")
+        self.assertIn("Existing Auth API", messages[0]["content"])
+        self.assertIn("JWT login", messages[0]["content"])
+        self.assertEqual(messages[-1], {"role": "user", "content": "What should I focus on?"})
+        self.assertEqual(len(messages), 4)
+
+    @override_settings(GROQ_API_KEY="")
+    def test_ai_chat_returns_503_when_api_key_missing(self):
+        response = self.client.post(
+            f"/api/boards/{self.board.id}/ai-chat/",
+            {"message": "Hello"},
+            format="json",
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_503_SERVICE_UNAVAILABLE)
+
+    def test_viewer_cannot_use_ai_endpoints(self):
+        self.login(self.viewer)
+
+        r_chat = self.client.post(
+            f"/api/boards/{self.board.id}/ai-chat/", {"message": "Hi"}, format="json"
+        )
+        r_break = self.client.post(
+            f"/api/boards/{self.board.id}/ai-breakdown/", {"goal": "Build chat"}, format="json"
+        )
+        r_apply = self.client.post(
+            f"/api/boards/{self.board.id}/ai-breakdown/apply/",
+            {"tasks": [{"title": "Task"}]},
+            format="json",
+        )
+
+        self.assertEqual(r_chat.status_code, status.HTTP_403_FORBIDDEN)
+        self.assertEqual(r_break.status_code, status.HTTP_403_FORBIDDEN)
+        self.assertEqual(r_apply.status_code, status.HTTP_403_FORBIDDEN)
+
+    @patch("boards.services.ai.call_groq")
+    def test_ai_breakdown_returns_sanitized_draft_without_saving(self, mock_groq):
+        llm_payload = {
+            "summary": "Plan for OAuth",
+            "tasks": [
+                {
+                    "title": "Add Google OAuth",
+                    "description": "Integrate OAuth flow",
+                    "priority": "URGENT_INVALID",
+                    "column_id": 999999,
+                    "assignee_ids": [self.member.id, self.outsider.id, 999999],
+                    "subtasks": ["Configure OAuth app", {"title": "Add callback endpoint"}],
+                }
+            ],
+        }
+        mock_groq.return_value = (json.dumps(llm_payload), "openai/gpt-oss-120b")
+
+        response = self.client.post(
+            f"/api/boards/{self.board.id}/ai-breakdown/",
+            {"goal": "Add Google OAuth login"},
+            format="json",
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(response.data["summary"], "Plan for OAuth")
+        self.assertEqual(len(response.data["tasks"]), 1)
+
+        task = response.data["tasks"][0]
+        self.assertEqual(task["priority"], "medium")
+        self.assertEqual(task["column_id"], self.todo.id)
+        self.assertEqual(task["assignee_ids"], [self.member.id])
+        self.assertEqual(task["subtasks"], ["Configure OAuth app", "Add callback endpoint"])
+        # Draft endpoint must not write new cards to the DB
+        self.assertEqual(Card.objects.filter(column__board=self.board).count(), 1)
+        self.assertTrue(mock_groq.call_args.kwargs["json_mode"])
+
+    @patch("boards.services.ai.call_groq", return_value=("not valid json", "openai/gpt-oss-120b"))
+    def test_ai_breakdown_returns_502_on_invalid_json(self, _mock_groq):
+        response = self.client.post(
+            f"/api/boards/{self.board.id}/ai-breakdown/",
+            {"goal": "Build something"},
+            format="json",
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_502_BAD_GATEWAY)
+
+    @patch("boards.services.nudges.send_discord_webhook", return_value=True)
+    def test_ai_breakdown_apply_creates_cards_subtasks_and_notifies(self, mock_webhook):
+        self.board.discord_webhook_url = "https://discord.com/api/webhooks/1/tok"
+        self.board.save(update_fields=["discord_webhook_url"])
+        self.member.discord_id = "555666777"
+        self.member.save(update_fields=["discord_id"])
+
+        with self.captureOnCommitCallbacks(execute=True):
+            response = self.client.post(
+                f"/api/boards/{self.board.id}/ai-breakdown/apply/",
+                {
+                    "tasks": [
+                        {
+                            "title": "Design schema",
+                            "description": "Draft models",
+                            "priority": "high",
+                            "column_id": self.todo.id,
+                            "assignee_ids": [self.member.id],
+                            "subtasks": ["Create models", "Run migrations"],
+                        },
+                        {
+                            "title": "Write API docs",
+                            "priority": "low",
+                            "subtasks": ["Update Postman"],
+                        },
+                    ]
+                },
+                format="json",
+            )
+
+        self.assertEqual(response.status_code, status.HTTP_201_CREATED)
+        self.assertEqual(response.data["created_count"], 2)
+        self.assertEqual(len(response.data["cards"]), 2)
+
+        first_card = Card.objects.get(title="Design schema")
+        second_card = Card.objects.get(title="Write API docs")
+        self.assertEqual((first_card.position, second_card.position), (0, 1))
+        self.assertEqual(
+            list(first_card.subtasks.values_list("title", flat=True)),
+            ["Create models", "Run migrations"],
+        )
+        self.assertEqual(list(first_card.assignees.all()), [self.member])
+        self.assertEqual(
+            CardActivity.objects.filter(card=first_card, action_type="created").count(), 1
+        )
+        self.assertEqual(
+            CardActivity.objects.filter(card=first_card, action_type="assigned").count(), 1
+        )
+        mock_webhook.assert_called_once()
+        self.assertIn("<@555666777>", mock_webhook.call_args.kwargs["content"])
+
+    def test_ai_breakdown_apply_rejects_foreign_column_or_outsider(self):
+        other_board_id = self.client.post("/api/boards/", {"title": "Other"}).data["id"]
+        foreign_column = Column.objects.filter(board_id=other_board_id).first()
+
+        r_col = self.client.post(
+            f"/api/boards/{self.board.id}/ai-breakdown/apply/",
+            {"tasks": [{"title": "Bad col", "column_id": foreign_column.id}]},
+            format="json",
+        )
+        r_user = self.client.post(
+            f"/api/boards/{self.board.id}/ai-breakdown/apply/",
+            {"tasks": [{"title": "Bad user", "assignee_ids": [self.outsider.id]}]},
+            format="json",
+        )
+
+        self.assertEqual(r_col.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertEqual(r_user.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertEqual(Card.objects.filter(column__board=self.board).count(), 1)

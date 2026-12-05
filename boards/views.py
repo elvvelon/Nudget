@@ -11,6 +11,9 @@ from .models import Board, BoardMember, Card, CardActivity, Column, Subtask
 from .permissions import require_role
 from .serializers import (
     AddMemberSerializer,
+    AIBreakdownApplySerializer,
+    AIBreakdownRequestSerializer,
+    AIChatRequestSerializer,
     BoardDetailSerializer,
     BoardMemberSerializer,
     BoardSerializer,
@@ -19,6 +22,7 @@ from .serializers import (
     ColumnSerializer,
     SubtaskSerializer,
 )
+from .services.ai import chat_with_board_assistant, generate_task_breakdown
 from .services.nudges import notify_card_assigned, send_manual_nudge
 
 OWNER = BoardMember.Role.OWNER
@@ -147,6 +151,134 @@ class BoardViewSet(viewsets.ModelViewSet):
         position = serializer.validated_data.get("position", next_position(board.columns))
         serializer.save(board=board, position=position)
         return Response(serializer.data, status=status.HTTP_201_CREATED)
+
+    @action(detail=True, methods=["post"], url_path="ai-chat")
+    def ai_chat(self, request, pk=None):
+        """POST /api/boards/{id}/ai-chat/ — chat with AI assistant using full board context (member+)."""
+        board = self.get_object()
+        require_role(request.user, board, MEMBER)
+        serializer = AIChatRequestSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        result = chat_with_board_assistant(
+            board,
+            message=serializer.validated_data["message"],
+            history=serializer.validated_data["history"],
+        )
+        return Response(result, status=status.HTTP_200_OK)
+
+    @action(detail=True, methods=["post"], url_path="ai-breakdown")
+    def ai_breakdown(self, request, pk=None):
+        """POST /api/boards/{id}/ai-breakdown/ — generate a JSON draft of tasks from a goal (member+)."""
+        board = self.get_object()
+        require_role(request.user, board, MEMBER)
+        serializer = AIBreakdownRequestSerializer(data=request.data, context={"board": board})
+        serializer.is_valid(raise_exception=True)
+        result = generate_task_breakdown(
+            board,
+            goal=serializer.validated_data["goal"],
+            target_column=serializer.validated_data.get("column"),
+        )
+        return Response(result, status=status.HTTP_200_OK)
+
+    @action(detail=True, methods=["post"], url_path="ai-breakdown/apply")
+    @transaction.atomic
+    def ai_breakdown_apply(self, request, pk=None):
+        """POST /api/boards/{id}/ai-breakdown/apply/ — save approved AI draft tasks to the board (member+)."""
+        board = self.get_object()
+        require_role(request.user, board, MEMBER)
+        serializer = AIBreakdownApplySerializer(data=request.data, context={"board": board})
+        serializer.is_valid(raise_exception=True)
+
+        default_column = (
+            board.columns.filter(is_done_column=False).order_by("position").first()
+            or board.columns.order_by("position").first()
+        )
+        if default_column is None:
+            raise ValidationError("This board has no columns to add tasks to.")
+
+        column_positions = {}
+        created_card_ids = []
+        pending_notifications = []
+
+        for task in serializer.validated_data["tasks"]:
+            column = task.get("column") or default_column
+            if column.id not in column_positions:
+                column_positions[column.id] = next_position(column.cards)
+            position = column_positions[column.id]
+            column_positions[column.id] += 1
+
+            card = Card.objects.create(
+                column=column,
+                title=task["title"],
+                description=task.get("description", ""),
+                priority=task.get("priority", Card.Priority.MEDIUM),
+                due_date=task.get("due_date"),
+                position=position,
+            )
+            created_card_ids.append(card.id)
+
+            CardActivity.objects.create(
+                card=card,
+                user=request.user,
+                action_type=CardActivity.ActionType.CREATED,
+                destination_column=column,
+            )
+
+            subtasks = [title.strip() for title in task.get("subtasks", []) if title.strip()]
+            if subtasks:
+                Subtask.objects.bulk_create(
+                    [
+                        Subtask(card=card, title=title, position=idx)
+                        for idx, title in enumerate(subtasks)
+                    ]
+                )
+
+            assignees = list(task.get("assignees", []))
+            if assignees:
+                card.assignees.set(assignees)
+                CardActivity.objects.bulk_create(
+                    [
+                        CardActivity(
+                            card=card,
+                            user=request.user,
+                            target_user=assignee,
+                            action_type=CardActivity.ActionType.ASSIGNED,
+                        )
+                        for assignee in assignees
+                    ]
+                )
+                pending_notifications.append((card, assignees))
+
+        if pending_notifications:
+            def _dispatch_notifications():
+                for card, assignees in pending_notifications:
+                    notify_card_assigned(card, assignees, assigned_by=request.user)
+
+            transaction.on_commit(_dispatch_notifications)
+
+        cards_by_id = {
+            card.id: card
+            for card in Card.objects.filter(id__in=created_card_ids)
+            .select_related("column__board")
+            .prefetch_related(
+                "assignees",
+                "subtasks",
+                Prefetch(
+                    "activities",
+                    queryset=CardActivity.objects.select_related(
+                        "user", "target_user", "source_column", "destination_column"
+                    ),
+                ),
+            )
+        }
+        ordered_cards = [cards_by_id[card_id] for card_id in created_card_ids]
+        return Response(
+            {
+                "created_count": len(ordered_cards),
+                "cards": CardDetailSerializer(ordered_cards, many=True).data,
+            },
+            status=status.HTTP_201_CREATED,
+        )
 
 
 class ColumnViewSet(

@@ -36,13 +36,13 @@ Student project groups, hackathon squads, and small development teams looking fo
 
 ## User Roles & Permissions
 
-Roles are assigned **per board** (`BoardMembership`), allowing a user to be a Team Lead on one project and a Guest on another:
+Roles are assigned **per board** (`BoardMember`), allowing a user to be a Team Lead on one project and a Guest on another:
 
 | Role | Capabilities & Permissions |
 | :--- | :--- |
-| **Owner (Team Lead)** | • Full control over board settings, columns, and deletion.<br>• Invite/remove board members and assign roles.<br>• Configure the Discord Webhook URL and auto-nudge settings.<br>• Trigger AI requirement breakdowns and bulk-approve tasks.<br>• Move cards from `Code Review` to `Done` (final approval). |
-| **Member (Contributor)** | • Create, edit, and assign task cards.<br>• Move cards across workflow columns (up to `Code Review`).<br>• Manage and check off subtasks.<br>• Trigger manual "Nudge" reminders for stagnant tasks. |
-| **Viewer (Guest)** | • Read-only access to the board, columns, cards, and progress checklists.<br>• Cannot modify board state, create tasks, or trigger notifications. |
+| **Owner (Team Lead)** | • Full control over board settings, columns, and deletion.<br>• Invite/remove board members and assign roles.<br>• Configure the Discord Webhook URL and auto-nudge settings.<br>• All Member capabilities (cards, subtasks, manual nudges, AI assistant & task breakdown). |
+| **Member (Contributor)** | • Create, edit, assign, and move task cards.<br>• Manage and check off subtasks.<br>• Trigger manual "Nudge" reminders for stagnant tasks.<br>• Chat with the board AI assistant and generate/apply AI task breakdowns. |
+| **Viewer (Guest)** | • Read-only access to the board, columns, cards, and progress checklists.<br>• Cannot modify board state, create tasks, trigger notifications, or use AI endpoints. |
 
 ---
 
@@ -50,10 +50,10 @@ Roles are assigned **per board** (`BoardMembership`), allowing a user to be a Te
 
 To satisfy advanced project requirements, Nudget implements two core non-trivial features:
 
-### 1. **AI-Powered Task Breakdown (LLM Integration):**
-* Users can send raw, unstructured text (such as project requirements or a assignment description) to `POST /api/boards/{id}/ai-breakdown`.
-* The backend uses an external LLM to parse the text and return a structured JSON draft of recommended task cards and subtasks.
-* **Human-in-the-Loop Workflow:** The draft is displayed on the frontend for user review. Once approved, the selected tasks are saved, preventing database pollution.
+### 1. **AI Assistant & Goal-to-Tasks Breakdown (Groq LLM):**
+* Powered by **Groq** (`openai/gpt-oss-120b` by default via the OpenAI-compatible Chat Completions API); every AI request automatically includes a live JSON snapshot of the board (columns, cards, subtasks, members) from the database.
+* **Board Chat (`POST /api/boards/{id}/ai-chat/`):** Members can chat with the assistant (with optional conversation `history`) to prioritize tasks, spot bottlenecks, or ask questions about the board.
+* **Human-in-the-Loop Breakdown (`POST /api/boards/{id}/ai-breakdown/` → `POST /api/boards/{id}/ai-breakdown/apply/`):** Send a high-level goal to get a validated JSON draft of suggested cards and subtasks (avoiding duplicates of existing cards). After review on the frontend, `/apply/` saves the approved tasks, subtasks, and activities atomically.
 
 ### 2. **Uniform Discord Notifications & Procrastination Nudging:**
 * Each board can be linked to a Discord channel via a standard webhook URL, with per-board controls (`auto_nudge_enabled`, `nudge_cooldown_hours`, `max_auto_nudges`) and per-column stagnation thresholds (defaults: **5 days** for `To Do`, **3 days** for active columns, skipped for `Done`).
@@ -81,14 +81,27 @@ Activate the virtual environment:
 * **macOS / Linux:** `source .venv/bin/activate`
 * **Windows (PowerShell):** `.venv\Scripts\Activate.ps1`
 
-### 2. Install dependencies and apply migrations
+### 2. Configure environment variables (Groq AI)
+
+Copy `.env.example` to `.env` and set your API key from [Groq Console](https://console.groq.com/keys):
+
+```bash
+cp .env.example .env
+```
+
+```env
+GROQ_API_KEY=gsk_your_api_key_here
+GROQ_MODEL=openai/gpt-oss-120b
+```
+
+### 3. Install dependencies and apply migrations
 
 ```bash
 pip install -r requirements.txt
 python manage.py migrate
 ```
 
-### 3. Run the development server
+### 4. Run the development server
 
 ```bash
 python manage.py runserver
@@ -99,13 +112,13 @@ CORS is pre-configured for the [NudgetFront](https://github.com/elvvelon/NudgetF
 
 You can also import [docs/nudget.postman_collection.json](docs/nudget.postman_collection.json) into Postman to test all endpoints.
 
-### 4. Run tests
+### 5. Run tests
 
 ```bash
 python manage.py test
 ```
 
-### 5. Automated Discord Nudges (Cron)
+### 6. Automated Discord Nudges (Cron)
 
 Preview stagnant cards without sending webhooks:
 

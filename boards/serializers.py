@@ -225,3 +225,71 @@ class BoardDetailSerializer(BoardSerializer):
 
     class Meta(BoardSerializer.Meta):
         fields = BoardSerializer.Meta.fields + ["members", "columns"]
+
+
+class AIChatMessageSerializer(serializers.Serializer):
+    """A single prior message in an AI chat conversation."""
+
+    role = serializers.ChoiceField(choices=["user", "assistant"])
+    content = serializers.CharField(max_length=4000)
+
+
+class AIChatRequestSerializer(serializers.Serializer):
+    """Input for POST /api/boards/{id}/ai-chat/."""
+
+    message = serializers.CharField(max_length=4000)
+    history = AIChatMessageSerializer(many=True, required=False, default=list)
+
+
+class AIBreakdownRequestSerializer(serializers.Serializer):
+    """Input for POST /api/boards/{id}/ai-breakdown/."""
+
+    goal = serializers.CharField(max_length=8000)
+    column_id = serializers.PrimaryKeyRelatedField(
+        source="column", queryset=Column.objects.all(), required=False, allow_null=True
+    )
+
+    def validate_column_id(self, column):
+        if column is not None and column.board_id != self.context["board"].id:
+            raise serializers.ValidationError("The column must belong to this board.")
+        return column
+
+
+class AIBreakdownTaskInputSerializer(serializers.Serializer):
+    """One reviewed task item inside POST /api/boards/{id}/ai-breakdown/apply/."""
+
+    title = serializers.CharField(max_length=200)
+    description = serializers.CharField(required=False, allow_blank=True, default="")
+    priority = serializers.ChoiceField(
+        choices=Card.Priority.choices, default=Card.Priority.MEDIUM
+    )
+    due_date = serializers.DateTimeField(required=False, allow_null=True, default=None)
+    column_id = serializers.PrimaryKeyRelatedField(
+        source="column", queryset=Column.objects.all(), required=False, allow_null=True
+    )
+    assignee_ids = serializers.PrimaryKeyRelatedField(
+        source="assignees", queryset=User.objects.all(), many=True, required=False, default=list
+    )
+    subtasks = serializers.ListField(
+        child=serializers.CharField(max_length=200),
+        required=False,
+        default=list,
+    )
+
+    def validate_column_id(self, column):
+        if column is not None and column.board_id != self.context["board"].id:
+            raise serializers.ValidationError("The column must belong to this board.")
+        return column
+
+    def validate_assignee_ids(self, users):
+        board = self.context["board"]
+        for user in users:
+            if get_role(user, board) is None:
+                raise serializers.ValidationError("Every assignee must be a member of this board.")
+        return users
+
+
+class AIBreakdownApplySerializer(serializers.Serializer):
+    """Input for POST /api/boards/{id}/ai-breakdown/apply/ — bulk-creates approved draft tasks."""
+
+    tasks = AIBreakdownTaskInputSerializer(many=True, allow_empty=False, max_length=30)
